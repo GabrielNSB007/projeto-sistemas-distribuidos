@@ -1,21 +1,83 @@
+x-backend: &backend
+  build:
+    context: .
+    target: backend
+  init: true
+  depends_on:
+    rabbitmq:
+      condition: service_healthy
+      restart: true
+  environment:
+    RABBITMQ_USER: ${RABBITMQ_USER:-guest}
+    RABBITMQ_PASS: ${RABBITMQ_PASS:-guest}
+    RABBITMQ_HOST: rabbitmq
+    RABBITMQ_PORT: "5672"
+    TASK_QUEUE: ${TASK_QUEUE:-task_queue}
+    RESULT_QUEUE: ${RESULT_QUEUE:-task_results}
+  volumes:
+    - ./uploads:/app/uploads
+    - ./convertidos:/app/convertidos
+
 services:
   rabbitmq:
     image: rabbitmq:4-management
     container_name: rabbitmq
     hostname: rabbitmq
-
     ports:
-      - "5672:5672"
-      - "15672:15672"
-
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
     environment:
-      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
-
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-guest}
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
-
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 12
     restart: unless-stopped
+
+  api:
+    <<: *backend
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  workers:
+    <<: *backend
+    hostname: file-conversion-workers
+    command:
+      - bash
+      - -c
+      - |
+        node dist/worker/worker.js &
+        first=$$!
+        node dist/worker/worker.js &
+        second=$$!
+        trap 'kill "$$first" "$$second" 2>/dev/null; wait; exit 0' TERM INT
+        wait -n "$$first" "$$second"
+        status=$$?
+        kill "$$first" "$$second" 2>/dev/null
+        wait
+        exit "$$status"
+
+  frontend:
+    build:
+      context: .
+      target: frontend
+    init: true
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      API_PROXY_TARGET: http://api:3000
+    ports:
+      - "127.0.0.1:5173:5173"
 
 volumes:
   rabbitmq_data:

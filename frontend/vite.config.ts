@@ -3,7 +3,7 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   server: {
     proxy: {
-      '/tasks': 'http://localhost:3000',
+      '/tasks': process.env.API_PROXY_TARGET || 'http://localhost:3000',
     },
   },
 })
