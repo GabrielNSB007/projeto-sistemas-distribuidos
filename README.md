@@ -16,7 +16,7 @@ A conversão suportada é **TXT em UTF-8 → PDF**, com arquivos de entrada não
 | RabbitMQ + amqplib | Desacoplamento entre recebimento e processamento, com filas de tarefas e resultados, confirmação de publicação e confirmação de consumo. |
 | PDFKit | Geração dos documentos PDF, reutilizando a lógica da APS em um módulo de conversão. |
 | JSON | Representação das respostas HTTP e das mensagens entre API e worker. |
-| Docker Compose | Execução do RabbitMQ com volume persistente e painel de gerenciamento. API e worker ainda executam no host. |
+| Docker Compose | Inicialização do RabbitMQ, da API, de dois workers e do frontend. |
 | Arquivos locais + Map em memória | Armazenamento inicial simples, compatível com o escopo da Entrega 1. Redis é uma possibilidade futura, ainda não implementada. |
 
 ## Arquitetura e fluxo
@@ -85,6 +85,7 @@ API e worker têm memórias independentes: as atualizações chegam à API pela 
 │   ├── client/
 │   └── test-rabbitmq.ts
 ├── tests/
+├── Dockerfile
 ├── docker-compose.yml
 ├── .env.example
 ├── package.json
@@ -252,77 +253,40 @@ Em falha de conversão, o worker envia `status: FALHA`, `caminho_resultado: null
 
 ## Configuração e execução
 
-### Pré-requisitos
+### Executar com Docker Compose
 
-- Node.js 22.18 ou superior compatível e npm.
-- Docker com o daemon em execução e Docker Compose.
-- Portas locais `3000`, `5672` e `15672` disponíveis.
-- Porta local `5173` disponível para o frontend.
-
-Execute os comandos na raiz do repositório. Instale as dependências e configure o ambiente:
+Com o Docker em execução e as portas locais `3000`, `5173`, `5672` e `15672` disponíveis, rode na raiz do repositório:
 
 ```bash
-npm install
-cp .env.example .env
-npm run build
+docker compose up --build
 ```
 
-O arquivo de exemplo contém credenciais de desenvolvimento local. O `.env` é ignorado pelo Git.
+O Compose instala as dependências, aguarda o RabbitMQ e inicia a API e dois processos de worker. O frontend inicia após a API responder ao teste de saúde. Tudo roda no Docker, sem precisar instalar Node.js no computador ou criar um `.env`.
 
-| Variável | Padrão da aplicação | Uso |
+- Frontend em **http://localhost:5173**.
+- API em **http://localhost:3000**.
+- Painel RabbitMQ em **http://localhost:15672**, com usuário e senha `guest` por padrão.
+
+Os logs aparecem no mesmo terminal. Para rodar em segundo plano, use `docker compose up --build -d` e consulte os logs com `docker compose logs -f`. Pressione `Ctrl+C` na execução em primeiro plano ou use `docker compose down` para encerrar. Os uploads e PDFs ficam em `uploads/` e `convertidos/` no repositório, e o volume do RabbitMQ é preservado. O estado das tarefas fica em memória e é perdido ao reiniciar a API.
+
+Os dois processos de worker rodam no serviço `workers`, com acesso aos mesmos PIDs para verificar os locks em `uploads/.task-claims/`. Cada processo recebe uma tarefa por vez (`prefetch(1)`).
+
+### Configuração opcional
+
+Para alterar as credenciais ou os nomes das filas, copie `.env.example` para `.env` e ajuste os valores. Usuário e senha iniciais são aplicados na criação do banco do RabbitMQ. Alterar o `.env` não troca as credenciais de um volume já inicializado.
+
+| Variável | Padrão | Uso |
 | --- | --- | --- |
 | `RABBITMQ_USER` | `guest` | Usuário AMQP e usuário inicial do container. |
 | `RABBITMQ_PASS` | `guest` | Senha AMQP e senha inicial do container. |
-| `RABBITMQ_HOST` | `localhost` | Host acessado pela API e pelo worker. |
-| `RABBITMQ_PORT` | `5672` | Porta AMQP. |
+| `RABBITMQ_HOST` | `localhost` no host | No Compose, API e workers usam o serviço `rabbitmq`. |
+| `RABBITMQ_PORT` | `5672` | Porta AMQP, fixa em `5672` na rede do Compose. |
 | `TASK_QUEUE` | `task_queue` | Fila de conversões. |
 | `RESULT_QUEUE` | `task_results` | Fila de resultados. |
 
-O Compose usa as credenciais do `.env`; mantenha-as iguais às da aplicação. Usuário e senha iniciais são aplicados na criação do banco do RabbitMQ: alterar o `.env` não troca automaticamente credenciais de um volume já inicializado. A porta HTTP da API é uma constante e não é configurada por essas variáveis.
+### Executar componentes no host
 
-### Terminal 1 — RabbitMQ
-
-```bash
-docker compose up -d rabbitmq
-docker compose logs -f rabbitmq
-```
-
-Aguarde a mensagem de inicialização concluída do RabbitMQ. `Ctrl+C` encerra apenas o acompanhamento dos logs; o container continua ativo.
-
-O painel fica em **http://localhost:15672**, com as credenciais do `.env`. A porta `5672` é usada pela aplicação; `15672` é usada pelo painel.
-
-### Terminal 2 — API
-
-```bash
-npm run server
-```
-
-A API registra o consumidor de `task_results` antes de começar a escutar em **http://localhost:3000**. Se o RabbitMQ ainda não estiver pronto, a inicialização falha: aguarde o broker e execute o comando novamente.
-
-### Terminais 3 e 4 — Workers
-
-```bash
-npx tsx src/worker/worker.ts
-```
-
-Execute o comando nos dois terminais, na mesma raiz do projeto e com a mesma configuração de filas. Aguarde o evento `worker.waiting_for_tasks` em cada terminal.
-
-Cada worker recebe uma tarefa por vez (`prefetch(1)`). Os workers compartilham `uploads/`, `convertidos/` e os locks em `uploads/.task-claims/`. O lock impede que dois workers convertam o mesmo `task_id` ao mesmo tempo, e o registro de conclusão permite ignorar duplicatas. Se o RabbitMQ reentregar a tarefa após a queda do worker, outro worker no mesmo computador pode recuperar o lock abandonado.
-
-API e worker devem permanecer ativos durante o teste. O Compose atual executa **somente o RabbitMQ**; ainda não há Dockerfile ou serviços para API e worker.
-
-### Outro terminal — Frontend
-
-Com o RabbitMQ, a API e pelo menos um worker ativos, execute na raiz do repositório:
-
-```bash
-npm ci --prefix frontend
-npm run dev --prefix frontend
-```
-
-Abra **http://localhost:5173**. O Vite encaminha `/tasks` para a API em `http://localhost:3000`.
-
-Para gerar o build, execute `npm run build --prefix frontend`. Se você servir `frontend/dist` fora do Vite, encaminhe a rota `/tasks` na mesma origem para a API Express.
+Para desenvolver com Node.js no host, inicie apenas o broker com `docker compose up -d --wait rabbitmq`. Com Node.js 22.18 ou superior compatível, use `npm ci` na raiz e inicie a API com `npm run server` e cada worker com `npx tsx src/worker/worker.ts`. Para o frontend, execute `npm ci --prefix frontend` e `npm run dev --prefix frontend`. O Vite encaminha `/tasks` para a API local.
 
 ## Teste do fluxo completo
 
@@ -340,7 +304,7 @@ O navegador guarda os IDs e consulta a API ao recarregar. Como a API mantém as 
 
 Em outro terminal, na raiz do projeto:
 
-Envie o TXT de exemplo:
+Envie o TXT de exemplo ou substitua `teste.txt` pelo caminho de outro TXT em UTF-8.
 
 Linux:
 ```bash
@@ -394,9 +358,9 @@ Abra `resultado.pdf` e confira o conteúdo, os acentos e as quebras de linha em 
 | Baixar uma tarefa pendente ou com falha | `409`. |
 | Baixar uma tarefa concluída com resultado disponível | `200` e PDF. |
 
-Para observar uma tarefa pendente, pare todos os workers com `Ctrl+C`, envie um TXT e consulte o ID. A API responde `202`, a tarefa permanece `PENDENTE` e o download retorna `409`. Reinicie o worker para consumir a mensagem e concluir a conversão.
+Para observar uma tarefa pendente, pare os workers com `docker compose stop workers`, envie um TXT e consulte o ID. A API responde `202`, a tarefa permanece `PENDENTE` e o download retorna `409`. Use `docker compose start workers` para consumir a mensagem e concluir a conversão.
 
-Para verificar uma falha de conversão, com todos os workers parados, envie uma tarefa, remova somente o TXT de teste correspondente em `uploads/` e reinicie o worker. A tarefa deve terminar em `FALHA`, sem download disponível.
+Para verificar uma falha de conversão, com todos os workers parados, envie uma tarefa, remova somente o TXT de teste correspondente em `uploads/` e execute `docker compose start workers`. A tarefa deve terminar em `FALHA`, sem download disponível.
 
 ### Teste de concorrência
 
@@ -416,14 +380,9 @@ A cada execução, o script copia `teste.txt` para `uploads/<task_id>.txt`, publ
 
 ### Encerramento e diagnóstico
 
-Encerre API e worker com `Ctrl+C`. Para parar o broker mantendo seu volume:
+Use `docker compose ps` para conferir os serviços e `docker compose logs api workers rabbitmq frontend` para consultar os logs.
 
-```bash
-docker compose stop rabbitmq
-```
-
-- `ERR_MODULE_NOT_FOUND`: execute `npm install` na raiz antes de iniciar os componentes.
-- Erro de conexão AMQP: confira o container, porta, host, credenciais e logs do RabbitMQ.
-- Tarefa pendente: confira se há consumidor em `task_queue` e se o worker iniciou sem erros.
-- Arquivo de entrada inexistente: execute API e worker na mesma raiz e confira `uploads/<task_id>.txt`.
+- Erro de conexão AMQP: confira a saúde e os logs do RabbitMQ e as credenciais do volume.
+- Tarefa pendente: confira se os logs de `workers` mostram dois eventos `worker.waiting_for_tasks`.
+- Arquivo de entrada inexistente: confira `uploads/<task_id>.txt`.
 - `404` após reiniciar a API: o estado em memória foi perdido, mesmo que o PDF continue no disco.
